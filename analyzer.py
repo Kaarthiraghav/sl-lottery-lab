@@ -6,7 +6,6 @@ import numpy as np
 import pandas as pd
 from scipy.stats import chisquare, false_discovery_control
 
-from config import LOTTERIES
 from db import get_conn
 
 
@@ -41,7 +40,14 @@ def load_draws(lottery_key: str) -> pd.DataFrame:
 def validate_draws(df: pd.DataFrame, cfg: dict) -> dict:
     """Check for missing draw numbers, wrong lengths, out-of-range values, and duplicates."""
     if df.empty:
-        return {"total": 0, "missing_draws": [], "invalid_rows": 0, "duplicate_draws": 0}
+        return {
+            "total": 0,
+            "date_range": "N/A",
+            "draw_range": "N/A",
+            "missing_draws": [],
+            "invalid_rows": 0,
+            "duplicate_draws": 0,
+        }
 
     nums_seq = df["draw_number"].tolist()
     expected = set(range(min(nums_seq), max(nums_seq) + 1))
@@ -73,7 +79,11 @@ def compute_frequencies(df: pd.DataFrame, cfg: dict) -> tuple[pd.Series, pd.Seri
     num_counter = Counter(all_nums)
     num_counts = pd.Series({n: num_counter.get(n, 0) for n in num_range})
 
-    letter_counts = df["special_symbol"].value_counts().sort_index()
+    if cfg.get("symbol_type") == "none":
+        letter_counts = pd.Series(dtype=int)
+    else:
+        letter_counts = df["special_symbol"].dropna().value_counts().sort_index()
+
     return num_counts, letter_counts
 
 
@@ -82,17 +92,18 @@ def run_uniformity_tests(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     tests = []
 
     # 1. Special symbol (letter) uniformity
-    letters = sorted(df["special_symbol"].dropna().unique())
-    if len(letters) > 1:
-        l_counts = df["special_symbol"].value_counts().reindex(letters, fill_value=0)
-        stat, p = chisquare(l_counts.values)
-        tests.append({"Target": "Special Letter", "Statistic": stat, "p_value": p})
+    if cfg.get("symbol_type") != "none":
+        letters = sorted(df["special_symbol"].dropna().unique())
+        if len(letters) > 1:
+            l_counts = df["special_symbol"].value_counts().reindex(letters, fill_value=0)
+            stat, p = chisquare(l_counts.values)
+            tests.append({"Target": "Special Letter", "Statistic": round(float(stat), 4), "p_value": float(p)})
 
     # 2. Numbers uniformity
     if cfg["format_type"] == "pool":
         num_counts, _ = compute_frequencies(df, cfg)
         stat, p = chisquare(num_counts.values)
-        tests.append({"Target": "Number Pool (Overall)", "Statistic": stat, "p_value": p})
+        tests.append({"Target": "Number Pool (Overall)", "Statistic": round(float(stat), 4), "p_value": float(p)})
     else:
         # Position-wise tests for digit games
         for pos in range(cfg["num_count"]):
@@ -100,7 +111,7 @@ def run_uniformity_tests(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
             c = Counter(col)
             obs = [c.get(d, 0) for d in range(cfg["min_num"], cfg["max_num"] + 1)]
             stat, p = chisquare(obs)
-            tests.append({"Target": f"Digit Position {pos + 1}", "Statistic": stat, "p_value": p})
+            tests.append({"Target": f"Digit Position {pos + 1}", "Statistic": round(float(stat), 4), "p_value": float(p)})
 
     res = pd.DataFrame(tests)
     if not res.empty:
@@ -114,12 +125,25 @@ def suggest_ticket(
 ) -> tuple[str, list[int]]:
     """Generate a single valid ticket using only `history_df`."""
     num_range = list(range(cfg["min_num"], cfg["max_num"] + 1))
-    letters = sorted(history_df["special_symbol"].dropna().unique().tolist()) or ["A"]
-
     num_counts, letter_counts = compute_frequencies(history_df, cfg)
 
+    # Letter / special symbol selection (guarded for symbol_type == 'none')
+    if cfg.get("symbol_type") == "none" or letter_counts.empty:
+        letter = "-"
+    else:
+        letters = sorted(letter_counts.index.tolist())
+        if strategy == "Random":
+            letter = rng.choice(letters)
+        elif strategy == "Hot":
+            letter = letter_counts.idxmax()
+        elif strategy == "Cold":
+            letter = letter_counts.idxmin()
+        else:
+            l_weights = [int(letter_counts.get(l, 0)) + 1 for l in letters]
+            letter = rng.choices(letters, weights=l_weights, k=1)[0]
+
+    # Number selection
     if strategy == "Random":
-        letter = rng.choice(letters)
         if cfg["format_type"] == "pool":
             nums = sorted(rng.sample(num_range, cfg["num_count"]))
         else:
@@ -127,7 +151,6 @@ def suggest_ticket(
         return letter, nums
 
     if strategy == "Hot":
-        letter = letter_counts.idxmax()
         if cfg["format_type"] == "pool":
             top_nums = num_counts.sort_values(ascending=False).index.tolist()[: cfg["num_count"]]
             nums = sorted(top_nums)
@@ -139,7 +162,6 @@ def suggest_ticket(
         return letter, nums
 
     if strategy == "Cold":
-        letter = letter_counts.idxmin()
         if cfg["format_type"] == "pool":
             bot_nums = num_counts.sort_values(ascending=True).index.tolist()[: cfg["num_count"]]
             nums = sorted(bot_nums)
@@ -152,9 +174,6 @@ def suggest_ticket(
         return letter, nums
 
     # Frequency-Weighted sampling (smoothed +1 so unseen numbers still have a chance)
-    l_weights = [letter_counts.get(l, 0) + 1 for l in letters]
-    letter = rng.choices(letters, weights=l_weights, k=1)[0]
-
     if cfg["format_type"] == "pool":
         n_weights = np.array([num_counts.get(n, 0) + 1 for n in num_range], dtype=float)
         probs = n_weights / n_weights.sum()
@@ -178,6 +197,7 @@ def backtest_strategies(
     strategies = ["Random", "Hot", "Cold", "Frequency-Weighted"]
     records = {s: {"num_matches": [], "letter_matches": []} for s in strategies}
     rng = random.Random(seed)
+    has_symbol = cfg.get("symbol_type") != "none"
 
     if len(df) <= min_history:
         return pd.DataFrame()
@@ -194,19 +214,22 @@ def backtest_strategies(
             else:
                 matches = sum(1 for a, b in zip(pred_nums, actual_nums) if a == b)
             records[s]["num_matches"].append(matches)
-            records[s]["letter_matches"].append(int(pred_letter == actual_letter))
+            if has_symbol:
+                records[s]["letter_matches"].append(int(pred_letter == actual_letter))
 
     summary = []
     for s in strategies:
         nm = records[s]["num_matches"]
         lm = records[s]["letter_matches"]
-        summary.append(
-            {
-                "Strategy": s,
-                "Draws Tested": len(nm),
-                "Avg Number Matches": round(float(np.mean(nm)), 4),
-                "Letter Hit Rate (%)": round(float(np.mean(lm)) * 100, 2),
-                "Best Match": int(np.max(nm)),
-            }
-        )
+        row = {
+            "Strategy": s,
+            "Draws Tested": len(nm),
+            "Avg Number Matches": round(float(np.mean(nm)), 4),
+            "Best Match": int(np.max(nm)),
+        }
+        if has_symbol and lm:
+            row["Letter Hit Rate (%)"] = round(float(np.mean(lm)) * 100, 2)
+        else:
+            row["Letter Hit Rate (%)"] = "N/A"
+        summary.append(row)
     return pd.DataFrame(summary)

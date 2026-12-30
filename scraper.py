@@ -38,24 +38,41 @@ def fetch_nlb_html(session: requests.Session, url: str) -> str:
     return resp.text
 
 
-def parse_nlb_row(text: str, num_count: int) -> dict | None:
-    m = re.search(
-        r"\b(\d{3,5})\s+(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\s+"
-        r"([A-Za-z]+\s+\d{1,2},\s+\d{4})\s+([A-Z])\s+([\d\s]+)",
-        text,
+def parse_nlb_row(text: str, num_count: int, symbol_type: str = "letter") -> dict | None:
+    base = (
+        r"\b(\d{1,5})\s+(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\s+"
+        r"([A-Za-z]+\s+\d{1,2},\s+\d{4})\s+"
     )
-    if not m:
-        return None
+    if symbol_type == "letter":
+        m = re.search(base + r"([A-Z])\s+([\d\s]+)", text)
+        if not m:
+            return None
+        symbol, nums_str = m.group(3), m.group(4)
+    elif symbol_type == "zodiac":
+        m = re.search(base + r"([A-Za-z]+)\s+([\d\s]+)", text)
+        if not m:
+            return None
+        symbol, nums_str = m.group(3).upper(), m.group(4)
+    elif symbol_type == "trailing_letter":
+        m = re.search(base + r"((?:\d+\s+){" + str(num_count) + r"})([A-Z])\b", text)
+        if not m:
+            return None
+        nums_str, symbol = m.group(3), m.group(4)
+    else:
+        m = re.search(base + r"(?:[A-Za-z]+\s+)?([\d\s]+)", text)
+        if not m:
+            return None
+        symbol, nums_str = None, m.group(3)
+
     draw_no = int(m.group(1))
     draw_date = datetime.strptime(m.group(2), "%B %d, %Y").strftime("%Y-%m-%d")
-    letter = m.group(3)
-    nums = [int(x) for x in m.group(4).split()][:num_count]
+    nums = [int(x) for x in nums_str.split()][:num_count]
     if len(nums) != num_count:
         return None
     return {
         "draw_number": draw_no,
         "draw_date": draw_date,
-        "special_symbol": letter,
+        "special_symbol": symbol,
         "numbers": nums,
     }
 
@@ -68,7 +85,7 @@ def scrape_nlb(session: requests.Session, lottery_key: str) -> list[dict]:
     results = []
     for tr in soup.select("table tr"):
         txt = " ".join(tr.get_text(" ", strip=True).split())
-        parsed = parse_nlb_row(txt, cfg["num_count"])
+        parsed = parse_nlb_row(txt, cfg["num_count"], cfg["symbol_type"])
         if parsed:
             results.append(parsed)
 
@@ -76,25 +93,37 @@ def scrape_nlb(session: requests.Session, lottery_key: str) -> list[dict]:
     return sorted(unique.values(), key=lambda x: x["draw_number"], reverse=True)
 
 
-def parse_dlb_text(text: str, num_count: int) -> list[dict]:
-    """Parse concatenated DLB pagination text (handles optional '|' and unclosed <tr> tags)."""
-    pattern = re.compile(
-        r"\b(\d{3,5})\s*\|?\s*(\d{4}-[A-Za-z]{3}-\d{2})\s+\w+\s+([A-Z])\s+((?:\d{1,2}\s+){"
-        + str(num_count)
-        + r"})"
-    )
+def parse_dlb_text(text: str, num_count: int, symbol_type: str = "letter") -> list[dict]:
+    """Parse concatenated DLB pagination text for both lettered and no-letter games."""
+    if symbol_type == "letter":
+        pattern = re.compile(
+            r"\b(\d{1,5})\s*\|?\s*(\d{4}-[A-Za-z]{3}-\d{2})\s+\w+\s+([A-Z])\s+((?:\d{1,2}\s+){"
+            + str(num_count)
+            + r"})"
+        )
+    else:
+        pattern = re.compile(
+            r"\b(\d{1,5})\s*\|?\s*(\d{4}-[A-Za-z]{3}-\d{2})\s+\w+\s+((?:\d{1,2}\s+){"
+            + str(num_count)
+            + r"})"
+        )
+
     draws = []
     for m in pattern.finditer(text + " "):
         draw_no = int(m.group(1))
         draw_date = datetime.strptime(m.group(2), "%Y-%b-%d").strftime("%Y-%m-%d")
-        letter = m.group(3)
-        nums = [int(x) for x in m.group(4).split()]
+        if symbol_type == "letter":
+            symbol = m.group(3)
+            nums = [int(x) for x in m.group(4).split()]
+        else:
+            symbol = None
+            nums = [int(x) for x in m.group(3).split()]
         if len(nums) == num_count:
             draws.append(
                 {
                     "draw_number": draw_no,
                     "draw_date": draw_date,
-                    "special_symbol": letter,
+                    "special_symbol": symbol,
                     "numbers": nums,
                 }
             )
@@ -131,7 +160,7 @@ def scrape_dlb(session: requests.Session, lottery_key: str) -> list[dict]:
         resp.raise_for_status()
         soup = BeautifulSoup(resp.text, "html.parser")
         plain = " ".join(soup.get_text(" ", strip=True).split())
-        page_draws = parse_dlb_text(plain, cfg["num_count"])
+        page_draws = parse_dlb_text(plain, cfg["num_count"], cfg["symbol_type"])
         if not page_draws:
             break
         before = len(all_draws)
