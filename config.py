@@ -129,15 +129,15 @@ LOTTERIES = {
         "min_num": 0,
         "max_num": 9,
     },
-    "lagna-waasi": {
+    "lagna-wasi": {
         "board": "NLB",
         "display_name": "Lagna Wasi (NLB)",
         "url": "https://www.nlb.lk/results/lagna-waasi",
         "format_type": "pool",
-        "symbol_type": "none",
-        "num_count": 4,
+        "symbol_type": "zodiac",
+        "num_count": 3,
         "min_num": 1,
-        "max_num": 40,
+        "max_num": 80,
     },
     "govisetha": {
         "board": "NLB",
